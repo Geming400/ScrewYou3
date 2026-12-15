@@ -38,12 +38,12 @@ class Param:
         "int", "unsigned int",
         "long", "unsigned long",
         "long long", "unsigned long long",
-        "float", "double", "long double"
+        "float", "double", "long double",
 
         "int8_t", "uint8_t",
         "int16_t", "uint16_t",
         "int32_t", "uint32_t",
-        "int64_t", "uint64_t",
+        "int64_t", "uint64_t", "size_t",
 
         "int_least8_t", "uint_least8_t",
         "int_least16_t", "uint_least16_t",
@@ -176,7 +176,7 @@ if (Mod::get()->getSettingValue<bool>("can-be-nullptr") && modUtils::chooseRando
         typeName = " ".join(rawStr.split(" ")[:-1]).strip()
         
         if templateReconstructor:
-            typeName = typeName.replace("[TEMPLATE]", templateReconstructor)
+            typeName = typeName.replace("[TEMPLATE]", f"<{templateReconstructor}>")
         
         inst = cls.__new__(cls)
         inst.__init__(name, typeName)
@@ -186,12 +186,12 @@ if (Mod::get()->getSettingValue<bool>("can-be-nullptr") && modUtils::chooseRando
     def fromRaws(cls, raws: list[str], templateReconstructor: list[str]) -> list[Self]:
         res: list[Self] = []
         
-        templateReconstructorI = 0
+        templateReconstructorIndex = 0
         for raw in raws:
             reconstructor: Optional[str] = None
             if "[TEMPLATE]" in raw:
-                reconstructor = templateReconstructor[templateReconstructorI]
-                templateReconstructorI += 1
+                reconstructor = templateReconstructor[templateReconstructorIndex]
+                templateReconstructorIndex += 1
                 
             res.append(cls.fromRaw(raw, reconstructor))
         
@@ -245,7 +245,7 @@ class CPPFunction:
     def isAndroid(self): return "android" in self.platforms
     
     def isBindingAvalaible(self):
-        return self.isWin() or self.isMac() or self.isIos() or self.isAndroid()
+        return self.originClass != "" and (self.isWin() or self.isMac() or self.isIos() or self.isAndroid())
     
     def isAvalaibleOnAllPlatforms(self):
         return self.isWin() and self.isMac() and self.isIos() and self.isAndroid()
@@ -437,22 +437,70 @@ def removeTemplateFormatting(params: str, replaceWith = "[TEMPLATE]") -> str:
     
     # return ret
     
-    return re.sub(r"<\w+(|.+?)>", replaceWith, params)
+    ret = ""
+    
+    openingTemplates: list[int] = []
+    closingTemplates: list[int] = []
+    for i, char in enumerate(params):
+        if char == "<":
+            openingTemplates.append(i)
+        elif char == ">":
+            closingTemplates.append(i)
+            
+        if len(openingTemplates) == 0 and len(closingTemplates) == 0:
+            ret += char
+        
+        # we have finished parsing a full template parameter
+        if len(openingTemplates) == len(closingTemplates) and len(openingTemplates) > 0 and len(closingTemplates) > 0:
+            ret += replaceWith
+            
+            openingTemplates.clear()
+            closingTemplates.clear()
+            
+    return ret
+    
+    openingTemplatePos = params.find("<")
+    endTemplatePos = params.rfind(">", openingTemplatePos)
+    return params[:openingTemplatePos] + replaceWith + params[endTemplatePos + 1:]
+    # return re.sub(r"<\w+(|.+?)>", replaceWith, params)
 
 def getTemplates(params: str) -> list[str]:
     if not "<" in params: return []
     
-    res: list[str] = list()
+    ret = []
     
-    for match in re.finditer(r"<\w+(|.+?)>", params):
-        res.append(match.group())
+    openingTemplates: list[int] = []
+    closingTemplates: list[int] = []
+    for i, char in enumerate(params):
+        if char == "<":
+            openingTemplates.append(i)
+        elif char == ">":
+            closingTemplates.append(i)
+        
+        # we have finished parsing a full template parameter
+        if len(openingTemplates) == len(closingTemplates) and len(openingTemplates) > 0 and len(closingTemplates) > 0:
+            ret.append(params[openingTemplates[0] + 1:closingTemplates[-1]])
+
+            openingTemplates.clear()
+            closingTemplates.clear()
+            
+    return ret
     
-    return res
+    # openingTemplatePos = params.find("<")
+    # endTemplatePos = params.rfind(">", openingTemplatePos)
+    
+    # return params[openingTemplatePos + 1:endTemplatePos]
+    
+    # for match in re.finditer(r"<\w+(|.+?)>", params):
+    #     res.append(match.group())
+    
+    # return res
 
 def reconstructTemplates(params: str, templateReconstructor: list[str]) -> str:
-    ret = params # strings are probably copied
+    ret = params
+    
     for i in range(params.count("[TEMPLATE]")):
-        ret = ret.replace("[TEMPLATE]", templateReconstructor[i], count=1)
+        ret = ret.replace("[TEMPLATE]", f"<{templateReconstructor[i]}>", count=1)
         
     return ret
 
@@ -569,6 +617,9 @@ def parseBromaFile(path: str | Path) -> BromaReturn:
                 # Turns into
                 # bool init(gd::string p0)
                 funcSignature = funcSignature.replace(paramsAsStr, params)
+                if currentClass == "":
+                    print(f"Ignoring top-level function {funcSignature}. Cannot hook top level functions")
+                    continue
             
                 if any(x in unparsedPlatforms for x in ("win", "m1", "imac", "ios")):
                     # this regex is used to remove the adresses of the platform's functions
@@ -646,6 +697,18 @@ def combineParsedBromaFiles(parsedBromaFiles: Iterable[BromaReturn]) -> BromaRet
         
     return ret
 
+def tests():
+    assert removeTemplateFormatting("std::string") == "std::string"
+    assert removeTemplateFormatting("std::vector<std::string>") == "std::vector[TEMPLATE]"
+    assert removeTemplateFormatting("std::vector<std::string> p0, std::map<int, std::string> p1") == "std::vector[TEMPLATE] p0, std::map[TEMPLATE] p1"
+    assert removeTemplateFormatting("std::map<std::string, std::vector<std::optional<std::map<int, std::optional<float>>>>>") == "std::map[TEMPLATE]"
+    
+    assert getTemplates("std::string") == []
+    assert getTemplates("std::vector<std::string>") == ["std::string"]
+    assert getTemplates("std::map<std::string, std::vector<int>>") == ["std::string, std::vector<int>"]
+    assert getTemplates("std::map<std::string, std::vector<int>> p0, std::vector<int> p1") == ["std::string, std::vector<int>", "int"]
+    
+
 # yeah std::string isn't a primitive type but I don't care
 # so shut up
 PRIMITIVE_TYPES: Final[list[str]] = list(Param.NUMERIC_TYPES) + list(Param.STRING_TYPES) + ["bool"]
@@ -653,6 +716,8 @@ ALLOWED_TYPES: Final[list[str]] = PRIMITIVE_TYPES
 
     
 if __name__ == "__main__":
+    tests()
+    
     args = parser.parse_args()
     gdBromaFile = (Path(args.bindings_path) / "GeometryDash.bro").resolve()
     # cocosBromaFile = (Path(args.bindings_path) / "Cocos2d.bro").resolve()
